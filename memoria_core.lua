@@ -9,12 +9,14 @@ local M = {
     GAP = 300,            -- seconds between automatic cleanups
     GAP_USELESS = 1800,   -- the same, when the last one gained almost nothing
     USEFUL_MB = 5,
+    GROWTH_MB = 25,       -- Lua growth since the last cleanup that makes a pause worth using
     LOG_STEP_MB = 10,     -- samples are logged only when usage moved this much
     LOG_MAX = 64 * 1024,
     log_path = nil,
     peak = 0,             -- highest use seen this session
     min_free = nil,       -- lowest free device memory seen this session
     previous = nil,       -- how the last session ended, see startSession
+    floor = nil,          -- Lua memory right after the last cleanup
     crashed = nil,        -- its last log line, only if it ended unexpectedly
 }
 
@@ -78,14 +80,15 @@ end
 --- Hands memory back. Returns the samples before and after.
 -- What pays off is malloc_trim after a book was opened or closed. DocCache only
 -- matters for PDF, CBZ and the like, or right after one of them.
-function M.clean()
+-- `quiet` spares the caches of other plugins: they would only build them again.
+function M.clean(quiet)
     local before = M.sample()
     local started = os.clock()
-    pcall(function() -- other plugins that listen (Repouso does)
+    if not quiet then pcall(function() -- other plugins that listen (Repouso does)
         local critical = before.free and before.free < M.LOW_FREE_MB
         package.loaded["ui/uimanager"]:broadcastEvent(
             require("ui/event"):new("MemoryReclaim", critical and "critical" or "soft"))
-    end)
+    end) end
     if pagesUnused() then
         pcall(function() package.loaded["document/doccache"]:clear() end)
     end
@@ -94,6 +97,7 @@ function M.clean()
     if ffi_ok then pcall(function() ffi.C.malloc_trim(0) end) end
     local ms = math.floor((os.clock() - started) * 1000)
     local after = M.sample()
+    M.floor = after.lua
     M.last = { at = os.time(), before = before, after = after, ms = ms }
     return before, after
 end
@@ -109,6 +113,22 @@ function M.maybeClean(ui, s, limit, now)
     if not (high or low) then return nil end
     if M.next_at and now < M.next_at and M.next_at - now <= M.GAP_USELESS then return nil end
     local before, after = M.clean()
+    M.next_at = now + (M.gain(before, after) >= M.USEFUL_MB and M.GAP or M.GAP_USELESS)
+    return before, after
+end
+
+--- Cleanup for a pause in reading, EPUB included: with many plugins the Lua
+-- part piles up garbage, mostly after heavy screens. Runs only if it grew.
+function M.pauseClean(now)
+    local lua = collectgarbage("count") / 1024
+    M.floor = M.floor or lua
+    local growth = lua - M.floor
+    if growth < M.GROWTH_MB then return nil end
+    now = now or os.time()
+    -- twice the growth means something new and heavy: do not sit out a long wait
+    if M.next_at and now < M.next_at and M.next_at - now <= M.GAP_USELESS
+        and (growth < 2 * M.GROWTH_MB or now - M.last.at < M.GAP) then return nil end
+    local before, after = M.clean(true)
     M.next_at = now + (M.gain(before, after) >= M.USEFUL_MB and M.GAP or M.GAP_USELESS)
     return before, after
 end
@@ -147,6 +167,55 @@ function M.tail(n)
     return out
 end
 
+-- Summary -------------------------------------------------------------
+
+local PLAIN = { ["á"]="a", ["à"]="a", ["ã"]="a", ["â"]="a", ["é"]="e", ["ê"]="e", ["í"]="i", ["ó"]="o", ["ô"]="o",
+    ["õ"]="o", ["ú"]="u", ["ç"]="c", ["Ú"]="U", ["É"]="E", ["Í"]="I" }
+
+--- "12-30 21:47 k187 l71 p41 medida": KOReader, free (livre) and plugins, in MB.
+-- No accents: phones disagree on how to read them in a QR code.
+local function short(line)
+    local date, k, l, lua, what = line:match("^%d+%-(%S+ %d+:%d+):%d+ | koreader (%S+) MB | livre (%S+) MB | lua (%S+) MB | arquivos %S+ MB | (.*)$")
+    if not date then return nil end
+    return (("%s k%s l%s p%s %s"):format(date, k, l, lua, what):gsub("[\195][\128-\191]", PLAIN):gsub("[\128-\255]", "?"))
+end
+
+--- The log in few characters, cut into `pages` parts of at most `size` bytes:
+-- first the unexpected ends, then as many recent lines as fit.
+function M.summary(head, size, pages)
+    local lines, ends = {}, {}
+    for _, path in ipairs{ M.log_path .. ".antigo", M.log_path } do
+        for line in (read(path) or ""):gmatch("[^\n]+") do
+            local text = short(line)
+            if text then
+                lines[#lines + 1] = text
+                if text:find("sessao anterior", 1, true) or text:find("fim: erro", 1, true) then ends[#ends + 1] = text end
+            end
+        end
+    end
+    local room = (size - 1) * (pages - 1) -- the last part absorbs what cutting at lines wastes
+    local out, used = { head }, #head
+    local function add(line, at)
+        if used + #line + 1 > room then return false end
+        table.insert(out, at, line)
+        used = used + #line + 1
+        return true
+    end
+    if #ends > 0 then
+        add("QUEDAS E ERROS", 2)
+        for i = #ends, math.max(1, #ends - 4), -1 do if not add(ends[i]:sub(1, 260), #out + 1) then break end end
+    end
+    add("RECENTES", #out + 1)
+    local at = #out + 1
+    for i = #lines, 1, -1 do if not add(lines[i]:sub(1, 260), at) then break end end
+    local parts = { "" }
+    for _, line in ipairs(out) do
+        if #parts[#parts] + #line + 1 > size then parts[#parts + 1] = "" end
+        parts[#parts] = parts[#parts] .. line .. "\n"
+    end
+    return parts
+end
+
 -- Session end ---------------------------------------------------------
 
 --- Changes each time the Kindle itself starts.
@@ -154,22 +223,45 @@ function M.bootId()
     return (read("/proc/sys/kernel/random/boot_id") or ""):match("^%x+")
 end
 
+-- Error messages that can be repeated as they are: none quotes a path or a title.
+local KNOWN = {
+    "attempt to [%w ]*%w", "bad argument #%d+", "stack overflow",
+}
+
 --- What crash.log says about the end of the previous run: "memory", "file.lua:12"
--- or nil. nil proves nothing: a killed process writes nothing there. Error texts
--- are left out because they may quote a book's path.
+-- or nil, and a longer clue for the log. nil proves nothing: a killed process
+-- writes nothing there. Nothing else is copied, since it may quote a book's path.
 function M.crashLogError(path)
-    local text = read(path, 64 * 1024) or ""
-    local runs, from = {}, 1 -- reader.lua prints this banner when it starts
+    -- all of it (KOReader keeps 500 KB): one plugin's dump can fill most of the file
+    local text = read(path, 1024 * 1024) or ""
+    local last_s, prev_e, from -- reader.lua prints this banner when it starts
+    from = 1
     while true do
         local s, e = text:find("launching...", from, true)
-        runs[#runs + 1] = text:sub(from, (s or 0) - 1)
         if not s then break end
-        from = e + 1
+        prev_e, last_s, from = last_s and from or 1, s, e + 1
     end
-    if #runs < 2 then return nil end
-    local run = runs[#runs - 1] -- the last one is the current run
-    if run:find("not enough memory", 1, true) or run:find("bad_alloc", 1, true) then return "memory" end
-    return run:match("luajit: [^\n]-([%w_%-%./]+%.lua:%d+)")
+    if not last_s then return nil end
+    local run = text:sub(prev_e, last_s - 1) -- what follows is the current run
+    if run:find("not enough memory", 1, true) or run:find("bad_alloc", 1, true) then return "memory", "falta de memória" end
+    local at, stop, where, message = 1, nil, nil, nil
+    while true do -- the last one, if there are several
+        local s, e, w, m = run:find("luajit: [^\n]-([%w_%-%./]+%.lua:%d+):?([^\n]*)", at)
+        if not s then break end
+        at, stop, where, message = e + 1, e, w, m
+    end
+    if not where then return nil end
+    local clue = where
+    for _, known in ipairs(KNOWN) do
+        local found = message:match(known)
+        if found then clue = clue .. " " .. found break end
+    end
+    local calls = {}
+    for line in run:sub(stop + 1, stop + 4000):gmatch("\n%s+([%w_%-%./]+%.lua:%d+): in ") do
+        if line ~= where and #calls < 4 then calls[#calls + 1] = line end
+    end
+    if #calls > 0 then clue = clue .. " < " .. table.concat(calls, " < ") end
+    return where, clue
 end
 
 local function lastBoot(path)
@@ -206,14 +298,16 @@ function M.startSession(path)
             p.kind = not (before and boot) and "unknown" or before == boot and "died" or "rebooted"
             M.crashed = last
         end
-        if M.crashed or p.kind == "error" then p.error = M.crashLogError((path:match("^.*/") or "") .. "crash.log") end
+        if M.crashed or p.kind == "error" then p.error, p.clue = M.crashLogError((path:match("^.*/") or "") .. "crash.log") end
         M.previous = p
         if M.crashed then
             M.log("a sessão anterior terminou sem se despedir: " .. ({
                 died = "o KOReader caiu, o Kindle seguiu ligado",
                 rebooted = "o Kindle reiniciou desde então",
                 unknown = "não sei se o Kindle reiniciou",
-            })[p.kind] .. (p.error and (" | crash.log: " .. p.error) or ""))
+            })[p.kind] .. (p.clue and (" | crash.log: " .. p.clue) or ""))
+        elseif p.clue then
+            M.log("erro da sessão anterior | crash.log: " .. p.clue)
         end
     end
     M.log("início | boot " .. (boot or "?"))

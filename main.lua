@@ -1,7 +1,7 @@
 --[[--
 Memória: tells whether the device still has free memory, and logs enough to
 tell an unexpected close from a requested restart. It also cleans up after a
-book is opened or closed. While an EPUB is being read a cleanup frees nothing.
+book is opened or closed, and in a pause if the plugins' memory grew a lot.
 ]]
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
@@ -16,6 +16,9 @@ local Memoria = WidgetContainer:extend{
 local CHECK_SECS = 120
 local SETTLE_SECS = 5 -- opening and closing a book still allocate for a moment
 
+local IDLE_SECS = 10 -- without a touch: a pause of the reader, not a page turn
+local ALERT_MB = 250 -- the alert threshold offered when the device has memory to spare
+local QR_BYTES, QR_PARTS = 600, 3 -- what a phone still reads from a 600 px wide screen
 local ALERT_DELAY_SECS = 15 -- after the cleanup that follows opening a book
 
 -- Shared by the instances of the file browser and of each book.
@@ -49,6 +52,14 @@ local function alert()
     if not G_reader_settings:isTrue("device_status_memory_alarm") then return nil, false end
     return G_reader_settings:readSetting("device_status_memory_threshold", 100),
         G_reader_settings:isTrue("device_status_memory_auto_restart")
+end
+
+--- Whether the alert only gets in the way: the device would still have memory
+-- to spare with KOReader at the higher threshold.
+local function alertTooLow(s)
+    local threshold, restarts = alert()
+    return threshold and threshold < ALERT_MB and not restarts and s.rss and s.free
+        and s.free - (ALERT_MB - s.rss) >= Core.OK_FREE_MB
 end
 
 local function verdict(free)
@@ -106,6 +117,21 @@ function Memoria:init()
         self:autoClean(s)
         UIManager:scheduleIn(CHECK_SECS, self.check)
     end
+    self.touched = function()
+        self.last_touch = os.time()
+        if self.waiting or suspended or stopped then return end
+        self.waiting = true
+        UIManager:scheduleIn(IDLE_SECS, self.pause)
+    end
+    self.pause = function()
+        local left = IDLE_SECS - (os.time() - self.last_touch)
+        if left > 0 and left <= IDLE_SECS then return UIManager:scheduleIn(left, self.pause) end
+        self.waiting = false
+        if not auto() then return end
+        local before, after = Core.pauseClean()
+        if before then Core.log("pausa, " .. describe(before, after), after) end
+    end
+    if UIManager.event_hook then UIManager.event_hook:register("InputEvent", self.touched) end
     self.settle = function() self:settled() end
     self.clean_now = function() self:cleanNow() end
     self.reload_now = function() self:reloadBook() end
@@ -120,6 +146,8 @@ function Memoria:stopTimers()
     if not self.check then return end
     UIManager:unschedule(self.check)
     UIManager:unschedule(self.settle)
+    UIManager:unschedule(self.pause)
+    self.waiting = false
     UIManager:unschedule(self.clean_now)
     UIManager:unschedule(self.reload_now)
 end
@@ -141,7 +169,11 @@ function Memoria:onResume()
     self:startTimers()
 end
 
-Memoria.onCloseWidget = Memoria.stopTimers
+function Memoria:onCloseWidget()
+    self:stopTimers()
+    if self.offer then UIManager:close(self.offer); self.offer = nil end -- asked again with the next book
+    if self.touched and UIManager.event_hook then UIManager.event_hook:unregister("InputEvent", self.touched) end
+end
 
 --- A book was just opened, or closed (then this is the file browser).
 function Memoria:settled()
@@ -218,6 +250,10 @@ function Memoria:hookAlert()
             s = Core.sample()
             if s.rss < st.memory_threshold then return nil end
             Core.log("aviso de memória do KOReader", s)
+            if alertTooLow(s) and setting("keep_alert") ~= st.memory_threshold then
+                if not self.offer then self:offerAlert(s) end
+                return interval()
+            end
         end)
         if not (ok and delay) then return orig(...) end
         UIManager:unschedule(hook)
@@ -230,10 +266,34 @@ function Memoria:hookAlert()
     end
 end
 
+function Memoria:raiseAlert()
+    G_reader_settings:saveSetting("device_status_memory_threshold", ALERT_MB)
+    local st = self.ui.devicestatus
+    if st then st.memory_threshold = ALERT_MB end -- KOReader reads the setting only when a book opens
+    Core.log("aviso do KOReader mudado para " .. ALERT_MB .. " MB")
+end
+
+--- Shown once in place of KOReader's alert. If declined, KOReader's own
+--- alert goes on as before.
+function Memoria:offerAlert(s)
+    local threshold = alert()
+    self.offer = require("ui/widget/confirmbox"):new{
+        text = fill("O KOReader usa {rss} MB e passou do seu aviso, de {threshold} MB.\n\nMas ainda sobram {free} MB livres no aparelho. Não é preciso reiniciar.\n\nQuer que o aviso só apareça a partir de {new} MB?",
+            { rss = s.rss, free = s.free, threshold = threshold, new = ALERT_MB }),
+        icon = "notice-info",
+        dismissable = false,
+        cancel_text = "Manter " .. threshold .. " MB",
+        cancel_callback = function() self.offer = nil; save("keep_alert", threshold) end,
+        ok_text = "Mudar para " .. ALERT_MB .. " MB",
+        ok_callback = function() self.offer = nil; self:raiseAlert() end,
+    }
+    UIManager:show(self.offer)
+end
+
 --- Called by KOReader when the plugin is disabled or deleted.
 function Memoria:stopPlugin()
     if stopped then return end
-    self:stopTimers()
+    self:onCloseWidget()
     if self.unhookAlert then self.unhookAlert() end
     if UIManager.quit == quit_hook then UIManager.quit = quit_orig end
     if Status and Status.startMemoryChecker == checker_hook then Status.startMemoryChecker = checker_orig end
@@ -298,6 +358,7 @@ function Memoria:summaryText(s)
         out[#out + 1] = "Desde que o KOReader abriu, já chegou a sobrar só {min} MB."
     elseif state == "boa" and threshold and Core.peak >= threshold then
         out[#out + 1] = "O aviso do KOReader aparece a partir de {threshold} MB. Ele olha só o que o KOReader usa, não o que sobra no aparelho. Por isso pode aparecer mesmo com memória livre."
+        if alertTooLow(s) then out[#out] = out[#out] .. " Sugiro mudar para " .. ALERT_MB .. " MB." end
     end
     return fill(table.concat(out, "\n\n"),
         { free = s.free, rss = s.rss, peak = Core.peak, threshold = threshold, min = Core.min_free })
@@ -306,15 +367,18 @@ end
 function Memoria:showSummary(touchmenu)
     local s = Core.sample()
     local short = s.free and s.free < Core.OK_FREE_MB
+    local raise = verdict(s.free) == "boa" and Core.min_free >= Core.LOW_FREE_MB
+        and Core.peak >= (alert() or math.huge) and alertTooLow(s)
     UIManager:show(require("ui/widget/confirmbox"):new{
         text = self:summaryText(s),
         icon = short and "notice-warning" or "notice-info",
         cancel_text = "Fechar",
         other_buttons_first = true,
         other_buttons = { { { text = "Detalhes técnicos", callback = function() self:showDetails() end } } },
-        no_ok_button = not short or self.ui.rolling ~= nil, -- useless in an EPUB
-        ok_text = "Liberar agora",
+        no_ok_button = not (short or raise),
+        ok_text = raise and "Mudar aviso" or "Liberar agora",
         ok_callback = function()
+            if raise then return self:raiseAlert() end
             -- pages are only dropped when nothing is open above the book
             if touchmenu then touchmenu:closeMenu() end
             UIManager:scheduleIn(0.5, self.clean_now)
@@ -349,7 +413,7 @@ function Memoria:detailsText()
     if closed then
         add("\nFechamento sem aviso")
         add(closed.line)
-        if closed.error then add("Erro no crash.log: " .. closed.error) end
+        if closed.error then add("Erro no crash.log: " .. (closed.clue or closed.error)) end
     end
     add("\nRegistro (mais recente primeiro)")
     local lines = Core.tail(15)
@@ -415,7 +479,56 @@ local function helpText()
     end
     return "O registro é um arquivo de texto com horários e números de memória. Ele não traz nomes de livros.\n\n"
         .. steps
-        .. "\n\nSem computador: abra \"Como está a memória\", toque em \"Detalhes técnicos\" e tire fotos da tela, rolando o texto até o fim."
+end
+
+--- The summary as QR codes, one at a time: read by the phone's camera, with no
+--- network. The phone gets plain text, which can be pasted anywhere.
+function Memoria:showCodes(n)
+    local Device, Geom = require("device"), require("ui/geometry")
+    if not self.codes then
+        local v = {
+            v = self.version, model = Device.model, ko = select(2, pcall(function() return require("version"):getShortVersion() end)),
+            peak = Core.peak, min = Core.min_free, auto = auto() and "sim" or "nao", alert = alert() or "nao",
+            plugins = #(package.loaded["pluginloader"] and package.loaded["pluginloader"].enabled_plugins or {}),
+        }
+        self.codes = Core.summary(fill("Memoria {v} {model} KOReader {ko} | {plugins} plugins | maior uso {peak} | menor livre {min} | limpeza {auto} | aviso {alert}", v),
+            QR_BYTES, QR_PARTS)
+    end
+    n = n or 1
+    local total, box = #self.codes, nil
+    local function go(to)
+        UIManager:close(box)
+        if to then self:showCodes(to) else self.codes = nil end
+    end
+    local row = { { text = "Fechar", callback = function() go(nil) end } }
+    if n > 1 then row[#row + 1] = { text = "Anterior", callback = function() go(n - 1) end } end
+    if n < total then row[#row + 1] = { text = "Próximo", callback = function() go(n + 1) end } end
+    local side = math.floor(math.min(Device.screen:getWidth(), Device.screen:getHeight()) * 0.8)
+    box = require("ui/widget/buttondialog"):new{
+        title = fill("Código {n} de {total}\nAponte a câmera do celular, copie o texto e envie para quem está ajudando.", { n = n, total = total }),
+        title_align = "center",
+        dismissable = false,
+        width_factor = 0.95,
+        buttons = { row },
+    }
+    box:addWidget(require("ui/widget/container/centercontainer"):new{
+        dimen = Geom:new{ w = box:getAddedWidgetAvailableWidth(), h = side },
+        require("ui/widget/qrwidget"):new{ text = "[" .. n .. "/" .. total .. "] " .. self.codes[n], width = side, height = side },
+    })
+    UIManager:show(box)
+end
+
+function Memoria:shareLog()
+    UIManager:show(require("ui/widget/confirmbox"):new{
+        text = "Dá para enviar um resumo do registro só com o celular. Ele aparece em até " .. QR_PARTS
+            .. " códigos QR, sem Wi-Fi e sem computador.\n\nO resumo traz horários, números de memória e o fim das sessões. Não traz nomes de livros.",
+        icon = "notice-info",
+        cancel_text = "Fechar",
+        ok_text = "Mostrar códigos",
+        ok_callback = function() self:showCodes() end,
+        other_buttons_first = true,
+        other_buttons = { { { text = "Arquivo completo, pelo cabo", callback = function() info(helpText()) end } } },
+    })
 end
 
 -- Update --------------------------------------------------------------
@@ -481,7 +594,7 @@ function Memoria:menuItems()
         },
         {
             text = "Liberar memória agora",
-            help_text = "Devolve o que o KOReader guardou e não está usando. Pode render algo logo depois de abrir ou fechar um livro. No meio de um EPUB, quase nada.\n\nNão apaga livros, anotações nem o ponto da leitura.",
+            help_text = "Devolve o que o KOReader guardou e não está usando. Costuma render mais depois de usar telas pesadas ou de abrir e fechar um livro.\n\nNão apaga livros, anotações nem o ponto da leitura.",
             separator = not self.ui.rolling,
             callback = function() UIManager:scheduleIn(0.5, self.clean_now) end, -- after the menu closes
         },
@@ -493,7 +606,7 @@ function Memoria:menuItems()
         } or false,
         {
             text = "Limpeza automática",
-            help_text = "Limpa alguns segundos depois de abrir ou fechar um livro. Em PDF e CBZ, limpa também durante a leitura, quando for preciso. Funciona em silêncio.\n\nDurante a leitura de um EPUB não limpa, porque não há o que liberar.",
+            help_text = "Limpa alguns segundos depois de abrir ou fechar um livro. Em PDF e CBZ, limpa também durante a leitura, quando for preciso. Funciona em silêncio.\n\nEm qualquer livro, e também na biblioteca, limpa se a memória dos plugins crescer " .. Core.GROWTH_MB .. " MB. Espera você ficar " .. IDLE_SECS .. " segundos sem tocar na tela.",
             checked_func = auto,
             callback = function() save("auto", not auto()) end,
         },
@@ -520,7 +633,7 @@ function Memoria:menuItems()
         {
             text = "Enviar registro para ajuda",
             keep_menu_open = true,
-            callback = function() info(helpText()) end,
+            callback = function() self:shareLog() end,
         },
         {
             text = "Procurar atualização (versão " .. tostring(self.version) .. ")",
@@ -539,7 +652,7 @@ function Memoria:addToMainMenu(menu_items)
             local free = Core.device()
             return free and fill("Memória: {v} ({free} MB livres)", { v = verdict(free), free = free }) or "Memória"
         end,
-        help_text = "Serve principalmente para entender o que acontece: mostra quanta memória sobra no aparelho e registra quando o KOReader fecha sem avisar.\n\nA limpeza ajuda pouco. Ela pode devolver um pouco de memória ao abrir ou fechar um livro, mas não durante a leitura de um EPUB.",
+        help_text = "Serve principalmente para entender o que acontece: mostra quanta memória sobra no aparelho e registra quando o KOReader fecha sem avisar.\n\nA limpeza automática pode devolver memória ao abrir ou fechar um livro e nas pausas da leitura, se os plugins tiverem acumulado sobras.",
         sorting_hint = "more_tools",
         sub_item_table_func = function() return self:menuItems() end,
     }
